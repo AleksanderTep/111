@@ -1,0 +1,270 @@
+
+# ============================================================
+# ИМПОРТЫ И НАСТРОЙКИ
+# ============================================================
+
+import os
+import threading
+from typing import Optional, Dict, Any, List
+import yaml
+from datetime import datetime, timedelta, timezone
+
+
+# ============================================================
+# РАЗДЕЛ 1 — Работа со временем
+# Единый часовой пояс и формат хранения даты и времени
+# ============================================================
+
+# Часовой пояс для хранения времени выдачи купонов
+LOCAL_TZ = timezone(timedelta(hours=3))  # GMT+3
+
+
+def now_local_str() -> str:
+    """Текущее время в GMT+3 в формате 'YYYY-MM-DDTHH:MM:SS+03:00'."""
+    return datetime.now(LOCAL_TZ).isoformat(timespec="seconds")
+
+
+# ============================================================
+# РАЗДЕЛ 2 — Работа с YML-файлами
+# Чтение, сохранение и синхронизация доступа к данным
+# ============================================================
+
+_lock = threading.Lock()
+
+
+def _load(path: str, default):
+    if not os.path.exists(path):
+        return default
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+        return data if data is not None else default
+
+
+def _save(path: str, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+    os.replace(tmp, path)
+
+
+# ============================================================
+# РАЗДЕЛ 3 — Хранилище пользователей
+# Поиск, регистрация и обновление данных пользователей
+# ============================================================
+
+class UsersStorage:
+
+    # ---------- Инициализация хранилища ----------
+
+    def __init__(self, path: str):
+        self.path = path
+        with _lock:
+            if not os.path.exists(path):
+                _save(path, {"users": []})
+
+    # ---------- Поиск пользователей ----------
+
+    def get_by_tg(self, tg_id: int) -> Optional[Dict[str, Any]]:
+        with _lock:
+            data = _load(self.path, {"users": []})
+        for u in data.get("users", []):
+            if int(u.get("telegram_id")) == int(tg_id):
+                return u
+        return None
+
+    def get_by_email(self, email: str) -> Optional[Dict[str, Any]]:
+        email = email.lower().strip()
+        with _lock:
+            data = _load(self.path, {"users": []})
+        for u in data.get("users", []):
+            if str(u.get("email", "")).lower() == email:
+                return u
+        return None
+
+    # ---------- Добавление и обновление пользователей ----------
+
+    def add_user(self, telegram_id: int, email: str, role: str = "user"):
+        with _lock:
+            data = _load(self.path, {"users": []})
+            data.setdefault("users", []).append({
+                "telegram_id": int(telegram_id),
+                "email": email.lower().strip(),
+                "role": role,
+            })
+            _save(self.path, data)
+
+    def update_email(self, telegram_id: int, email: str):
+        with _lock:
+            data = _load(self.path, {"users": []})
+            for u in data.get("users", []):
+                if int(u.get("telegram_id")) == int(telegram_id):
+                    u["email"] = email.lower().strip()
+            _save(self.path, data)
+
+
+# ============================================================
+# РАЗДЕЛ 4 — Хранилище купонов
+# Создание, резервирование, погашение, поиск и учёт купонов
+# ============================================================
+
+class CouponsStorage:
+
+    # ---------- Инициализация хранилища ----------
+
+    def __init__(self, path: str):
+        self.path = path
+        with _lock:
+            if not os.path.exists(path):
+                _save(path, {"coupons": []})
+
+    # ---------- Добавление купона ----------
+
+    def add(self, number: str, telegram_id: int, email: str) -> Dict[str, Any]:
+        record = {
+            "number": number,
+            "telegram_id": int(telegram_id),
+            "email": email,
+            "issued_at": now_local_str(),
+            "status": "issued",          # <-- новое поле
+        }
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+            data.setdefault("coupons", []).append(record)
+            _save(self.path, data)
+        return record
+
+    # ---------- Поиск купона по номеру ----------
+
+    def get_by_number(self, number: str) -> Optional[Dict[str, Any]]:
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+        for c in data.get("coupons", []):
+            if c.get("number") == number:
+                return c
+        return None
+
+    # ---------- Резервирование и выдача номера купона ----------
+
+    def next_number(self) -> str:
+        """Возвращает следующий номер в формате 0001, 0002, ... и резервирует его.
+
+        Резервирование — запись-заглушка со статусом 'reserved', чтобы
+        параллельные вызовы не получили один и тот же номер.
+        Если после резервирования выдача сорвалась — вызвать release_number().
+        """
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+            max_n = 0
+            for c in data.get("coupons", []):
+                num = str(c.get("number", ""))
+                if num.isdigit():
+                    max_n = max(max_n, int(num))
+            new_n = max_n + 1
+            number = f"{new_n:04d}"
+            data.setdefault("coupons", []).append({
+                "number": number,
+                "telegram_id": 0,
+                "email": "",
+                "issued_at": "",
+                "status": "reserved",
+            })
+            _save(self.path, data)
+            return number
+
+    def finalize_number(self, number: str, telegram_id: int, email: str) -> Dict[str, Any]:
+        """Заполняет ранее зарезервированный номер реальными данными."""
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+            for c in data.get("coupons", []):
+                if c.get("number") == number:
+                    c["telegram_id"] = int(telegram_id)
+                    c["email"] = email
+                    c["issued_at"] = now_local_str()
+                    c["status"] = "issued"
+                    _save(self.path, data)
+                    return dict(c)
+            raise RuntimeError(f"Резерв {number} не найден")
+
+    def release_number(self, number: str) -> None:
+        """Удаляет резерв, если выдача не состоялась."""
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+            data["coupons"] = [
+                c for c in data.get("coupons", []) if c.get("number") != number
+            ]
+            _save(self.path, data)
+
+    # ---------- Погашение купона ----------
+
+    def mark_used(self, number: str) -> Optional[str]:
+        """
+        Меняет статус купона на 'used'.
+        Возвращает:
+          - 'ok'        — успешно погашен
+          - 'not_found' — купон не найден
+          - 'already'   — уже был погашен
+        """
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+            found = None
+            for c in data.get("coupons", []):
+                if c.get("number") == number:
+                    found = c
+                    break
+            if not found:
+                return "not_found"
+            if found.get("status") == "used":
+                return "already"
+            found["status"] = "used"
+            _save(self.path, data)
+            return "ok"
+
+    # ---------- Проверка существования купона ----------
+
+    def exists(self, number: str) -> bool:
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+        return any(c.get("number") == number for c in data.get("coupons", []))
+
+    # ---------- Получение списков купонов ----------
+
+    def list_all(self) -> List[Dict[str, Any]]: #для генерации отчета в xls
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+        return list(data.get("coupons", []))
+
+    def list_for_user(self, telegram_id: int) -> List[Dict[str, Any]]:
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+        return [c for c in data.get("coupons", []) if int(c.get("telegram_id")) == int(telegram_id)]
+
+    # ---------- Проверка выдачи купона за текущий день ----------
+
+    def has_today(self, telegram_id: int) -> bool:
+        """True, если у пользователя уже есть купон за сегодня (по GMT+3)."""
+        today = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+        for c in data.get("coupons", []):
+            if int(c.get("telegram_id", 0)) != int(telegram_id):
+                continue
+            if str(c.get("issued_at", "")).startswith(today):
+                return True
+        return False
+
+    # ---------- Получение купонов за указанный месяц ----------
+
+    def list_for_month(self, month: int) -> List[Dict[str, Any]]:
+        """Возвращает купоны, выданные в указанном месяце (по GMT+3)."""
+        with _lock:
+            data = _load(self.path, {"coupons": []})
+        result = []
+        for c in data.get("coupons", []):
+            issued = str(c.get("issued_at", ""))
+            try:
+                m = int(issued[5:7])
+            except (ValueError, IndexError):
+                continue
+            if m == month:
+                result.append(c)
+        return result
