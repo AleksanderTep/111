@@ -1,0 +1,821 @@
+import logging
+import random
+import os
+import time
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ConversationHandler,
+    ContextTypes,
+    filters,
+)
+
+from excel_report import build_coupons_xlsx
+from config import (
+    BOT_TOKEN,
+    USERS_FILE,
+    COUPONS_FILE,
+    CODE_TTL,
+    NOTIFY_TELEGRAM_IDS,
+    ALLOWED_EMAIL_DOMAIN,
+    REPORTS_DIR,
+)
+
+from storage import UsersStorage, CouponsStorage
+from email_sender import send_code
+from coupon import render_coupon
+from datetime import datetime
+from storage import LOCAL_TZ
+from html import escape
+
+
+DEBUG_PRINT_CODE = False  # В проде всегда False
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+
+log = logging.getLogger(__name__)
+
+users_db = UsersStorage(USERS_FILE)
+coupons_db = CouponsStorage(COUPONS_FILE)
+
+# Состояния диалогов
+WAIT_EMAIL, WAIT_CODE, WAIT_REPORT_MONTH = range(3)
+
+
+# ============================================================
+# БЛОК 1 - КЛАВИАТУРЫ TELEGRAM
+# ============================================================
+
+# 1.1 - Кнопка регистрации.
+def kb_register():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "📝 Зарегистрироваться",
+                callback_data="register"
+            )
+        ]
+    ])
+
+
+# 1.2 - Кнопка создания купона.
+def kb_create_coupon():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🎟 Создать купон",
+                callback_data="create_coupon"
+            )
+        ]
+    ])
+
+
+# 1.3 - Панель администратора.
+def kb_admin_panel():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🎟 Создать купон",
+                callback_data="create_coupon"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "📊 Получить отчёт",
+                callback_data="report"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "📥 Отчёт в Excel",
+                callback_data="report_excel"
+            )
+        ],
+    ])
+
+
+# ============================================================
+# БЛОК 2 - ЗАПУСК БОТА
+# ============================================================
+
+# 2 - Проверяет регистрацию и показывает соответствующее меню.
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    # Персональные операции доступны только в личном чате.
+    if update.effective_chat.type != "private":
+        await update.message.reply_text(
+            "Пожалуйста, откройте личный чат с ботом."
+        )
+        return ConversationHandler.END
+
+    # Очистка данных предыдущего незавершённого диалога.
+    context.user_data.clear()
+
+    tg_id = update.effective_user.id
+    user = users_db.get_by_tg(tg_id)
+
+    if user:
+        kb = (
+            kb_admin_panel()
+            if user["role"] == "admin"
+            else kb_create_coupon()
+        )
+
+        await update.message.reply_text(
+            f"Здравствуйте, {user['email']}!",
+            reply_markup=kb,
+        )
+
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        "Вы не зарегистрированы. "
+        "Нажмите кнопку ниже, чтобы зарегистрироваться.",
+        reply_markup=kb_register(),
+    )
+
+    return ConversationHandler.END
+
+
+# ============================================================
+# БЛОК 6 - ОТЧЁТНОСТЬ: КОМАНДА /REPORT
+# ============================================================
+
+# 6.1 - Запрашивает месяц отчёта через команду /report.
+async def report_cmd(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user = users_db.get_by_tg(update.effective_user.id)
+
+    if not user or user["role"] != "admin":
+        await update.message.reply_text(
+            "⛔ Недостаточно прав."
+        )
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        "Отчёт за какой месяц? Введите номер месяца (1–12):"
+    )
+
+    return WAIT_REPORT_MONTH
+
+
+# ============================================================
+# БЛОК 3 - РЕГИСТРАЦИЯ ПОЛЬЗОВАТЕЛЯ
+# ============================================================
+
+# 3.1 - Начинает регистрацию и запрашивает email.
+async def register_click(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+
+    if update.effective_chat.type != "private":
+        await query.answer(
+            "Регистрация доступна только в личном чате.",
+            show_alert=True,
+        )
+        return ConversationHandler.END
+
+    await query.answer()
+
+    tg_id = query.from_user.id
+    user = users_db.get_by_tg(tg_id)
+
+    # 1) Проверка повторной регистрации по Telegram ID.
+    if user:
+        kb = (
+            kb_admin_panel()
+            if user["role"] == "admin"
+            else kb_create_coupon()
+        )
+
+        context.user_data.clear()
+
+        await query.edit_message_text(
+            f"Вы уже зарегистрированы.\n"
+            f"Email: {user['email']}",
+            reply_markup=kb,
+        )
+
+        return ConversationHandler.END
+
+    # 2) Очистка данных предыдущей попытки регистрации.
+    context.user_data.clear()
+
+    await query.edit_message_text(
+        "Введите ваш email:"
+    )
+
+    return WAIT_EMAIL
+
+
+# 3.2 - Проверяет email и отправляет код подтверждения.
+async def got_email(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    email = update.message.text.strip().lower()
+    tg_id = update.effective_user.id
+
+    # 1) Повторная проверка регистрации пользователя.
+    user = users_db.get_by_tg(tg_id)
+
+    if user:
+        context.user_data.clear()
+
+        kb = (
+            kb_admin_panel()
+            if user["role"] == "admin"
+            else kb_create_coupon()
+        )
+
+        await update.message.reply_text(
+            "Вы уже зарегистрированы.",
+            reply_markup=kb,
+        )
+
+        return ConversationHandler.END
+
+    # 2) Базовая валидация формата.
+    if "@" not in email or "." not in email.split("@")[-1]:
+        await update.message.reply_text(
+            "Похоже, это не email. Попробуйте снова:"
+        )
+
+        return WAIT_EMAIL
+
+    # 3) Проверка домена.
+    domain = email.split("@")[-1]
+
+    if domain != ALLOWED_EMAIL_DOMAIN.lower():
+        await update.message.reply_text(
+            f"Регистрация доступна только "
+            f"для почты @{ALLOWED_EMAIL_DOMAIN}.\n"
+            f"Введите email с доменом "
+            f"@{ALLOWED_EMAIL_DOMAIN}:"
+        )
+
+        return WAIT_EMAIL
+
+    # 4) Проверка, что email ещё не привязан
+    # к другому Telegram-аккаунту.
+    if users_db.get_by_email(email):
+        await update.message.reply_text(
+            "Этот email уже привязан "
+            "к другому Telegram-аккаунту.\n"
+            "Введите другой email:"
+        )
+
+        return WAIT_EMAIL
+
+    # 5) Создание и сохранение кода подтверждения.
+    code = f"{random.randint(0, 999999):06d}"
+
+    context.user_data["pending_email"] = email
+    context.user_data["pending_code"] = code
+    context.user_data["code_ts"] = time.time()
+
+    try:
+        if DEBUG_PRINT_CODE:
+            log.info(
+                "DEBUG код для %s: %s",
+                email,
+                code,
+            )
+
+        send_code(email, code)
+
+    except Exception as e:
+        log.exception(
+            "Ошибка отправки письма: %s",
+            e,
+        )
+
+        context.user_data.clear()
+
+        await update.message.reply_text(
+            "Не удалось отправить письмо. "
+            "Проверьте email или попробуйте позже.\n"
+            "Введите email снова:"
+        )
+
+        return WAIT_EMAIL
+
+    await update.message.reply_text(
+        f"Код подтверждения отправлен на {email}.\n"
+        "Введите код из письма:"
+    )
+
+    return WAIT_CODE
+
+
+# 3.3 - Проверяет код и сохраняет пользователя.
+async def got_code(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    entered = update.message.text.strip()
+    expected = context.user_data.get("pending_code")
+    email = context.user_data.get("pending_email")
+    ts = context.user_data.get("code_ts", 0)
+
+    # 1) Проверка наличия данных регистрации.
+    if not expected or not email:
+        context.user_data.clear()
+
+        await update.message.reply_text(
+            "Регистрация не начата или была прервана.\n"
+            "Введите /start."
+        )
+
+        return ConversationHandler.END
+
+    # 2) Проверка срока действия кода.
+    if time.time() - ts > CODE_TTL:
+        context.user_data.clear()
+
+        await update.message.reply_text(
+            "Код истёк. Начните заново командой /start."
+        )
+
+        return ConversationHandler.END
+
+    # 3) Проверка введённого кода.
+    if entered != expected:
+        await update.message.reply_text(
+            "Неверный код. Попробуйте ещё раз "
+            "или /start для отмены:"
+        )
+
+        return WAIT_CODE
+
+    tg_id = update.effective_user.id
+
+    # 4) Атомарная проверка уникальности
+    # Telegram ID и email при сохранении.
+    try:
+        result = users_db.add_user_unique(
+            tg_id,
+            email,
+            role="user",
+        )
+
+    except Exception:
+        log.exception(
+            "Ошибка сохранения пользователя"
+        )
+
+        context.user_data.clear()
+
+        await update.message.reply_text(
+            "Не удалось завершить регистрацию. "
+            "Попробуйте позже через /start."
+        )
+
+        return ConversationHandler.END
+
+    context.user_data.clear()
+
+    if result == "tg_exists":
+        user = users_db.get_by_tg(tg_id)
+
+        kb = (
+            kb_admin_panel()
+            if user and user["role"] == "admin"
+            else kb_create_coupon()
+        )
+
+        await update.message.reply_text(
+            "Вы уже зарегистрированы.",
+            reply_markup=kb,
+        )
+
+        return ConversationHandler.END
+
+    if result == "email_exists":
+        await update.message.reply_text(
+            "Этот email уже привязан "
+            "к другому Telegram-аккаунту.\n"
+            "Введите /start для повторной регистрации."
+        )
+
+        return ConversationHandler.END
+
+    if result != "ok":
+        log.error(
+            "Неизвестный результат регистрации: %s",
+            result,
+        )
+
+        await update.message.reply_text(
+            "Не удалось завершить регистрацию. "
+            "Попробуйте позже."
+        )
+
+        return ConversationHandler.END
+
+    await update.message.reply_text(
+        f"✅ Регистрация завершена!\n"
+        f"Email: {email}\n"
+        f"Роль: user",
+        reply_markup=kb_create_coupon(),
+    )
+
+    return ConversationHandler.END
+
+
+# ============================================================
+# БЛОК 4 - ВЫДАЧА КУПОНОВ
+# ============================================================
+
+# 4.2 - Резервирует номер, создаёт и отправляет купон,
+# уведомляет администраторов.
+async def _issue_coupon(
+    context: ContextTypes.DEFAULT_TYPE,
+    user,
+    chat_id: int,
+):
+    """Генерирует купон и уведомляет администраторов."""
+
+    tg_id = user["telegram_id"]
+    email = user["email"]
+
+    issue_day = datetime.now(LOCAL_TZ).date()
+
+    # 1) Атомарная проверка дневного лимита
+    # и резервирование номера купона.
+    try:
+        number = coupons_db.reserve_for_user(
+            tg_id,
+            email,
+        )
+
+    except Exception:
+        log.exception(
+            "Ошибка резервирования номера купона"
+        )
+
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Не удалось создать купон. "
+                 "Попробуйте позже.",
+        )
+
+        return
+
+    if number is None:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="⛔ Вы уже получали купон сегодня.\n"
+                 "Следующий купон будет доступен завтра.",
+        )
+
+        return
+
+    # 2) Генерация изображения и сохранение купона.
+    try:
+        path = render_coupon(number)
+
+        # Проверка смены календарного дня
+        # во время создания купона.
+        if datetime.now(LOCAL_TZ).date() != issue_day:
+            raise RuntimeError(
+                "Дата изменилась во время создания купона"
+            )
+
+        record = coupons_db.finalize_number(
+            number,
+            tg_id,
+            email,
+        )
+
+    except Exception as e:
+        log.exception(
+            "Ошибка выдачи купона %s: %s",
+            number,
+            e,
+        )
+
+        # Освобождаем только незавершённую резервацию.
+        try:
+            coupons_db.release_number(number)
+
+        except Exception:
+            log.exception(
+                "Не удалось освободить номер %s",
+                number,
+            )
+
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Не удалось создать купон. "
+                 "Попробуйте позже.",
+        )
+
+        return
+
+    # 3) Отправка уже сохранённого купона пользователю.
+    delivered = False
+
+    try:
+        with open(path, "rb") as photo:
+            await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=photo,
+                caption=(
+                    f"🎟 Ваш купон № <b>{escape(str(number))}</b>\n"
+                    f"Владелец: {escape(email)}"
+                ),
+                parse_mode="HTML",
+            )
+
+        delivered = True
+
+    except Exception:
+        log.exception(
+            "Купон %s создан, но не отправлен",
+            number,
+        )
+
+    # 4) Уведомление администраторов выполняется
+    # независимо от результата отправки изображения.
+    await notify_admins_about_coupon(
+        context,
+        number=record["number"],
+        owner_email=record["email"],
+        owner_tg_id=record["telegram_id"],
+        issued_at=record["issued_at"],
+    )
+
+    kb = (
+        kb_admin_panel()
+        if user["role"] == "admin"
+        else kb_create_coupon()
+    )
+
+    # 5) Ошибка отправки не должна приводить
+    # к повторному выпуску сохранённого купона.
+    if delivered:
+        message = (
+            "✅ Купон успешно создан.\n"
+            "Следующий купон будет доступен завтра."
+        )
+
+    else:
+        message = (
+            "Купон был создан, но возникла ошибка "
+            "при отправке изображения.\n"
+            "Обратитесь к администратору."
+        )
+
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=message,
+            reply_markup=kb,
+        )
+
+    except Exception:
+        log.exception(
+            "Не удалось отправить сообщение о купоне %s",
+            number,
+        )
+
+
+# 4.1 - Проверяет регистрацию и возможность выдачи
+# купона за текущий день.
+async def create_coupon(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+
+    if update.effective_chat.type != "private":
+        await query.answer(
+            "Купоны доступны только в личном чате.",
+            show_alert=True,
+        )
+
+        return
+
+    tg_id = query.from_user.id
+    user = users_db.get_by_tg(tg_id)
+
+    # 1) Проверка регистрации пользователя.
+    if not user:
+        await query.answer()
+
+        await query.edit_message_text(
+            "Вы не зарегистрированы.",
+            reply_markup=kb_register(),
+        )
+
+        return
+
+    # 2) Проверка наличия купона за текущий день.
+    if coupons_db.has_today(tg_id):
+        await query.answer(
+            "Вы уже получали купон сегодня. "
+            "Следующий купон будет доступен завтра.",
+            show_alert=True,
+        )
+
+        return
+
+    await query.answer()
+
+    # 3) Выдача нового купона.
+    await _issue_coupon(
+        context,
+        user,
+        chat_id=query.message.chat_id,
+    )
+
+
+# 4.3 - Обрабатывает устаревшую кнопку
+# подтверждения повторной выдачи.
+async def coupon_confirm_yes(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+
+    # Старые кнопки не должны создавать новые купоны.
+    await query.answer(
+        "Повторная выдача купонов запрещена.",
+        show_alert=True,
+    )
+
+    try:
+        await query.edit_message_text(
+            "Эта кнопка больше не действует.\n"
+            "Для возврата в меню введите /start."
+        )
+
+    except Exception:
+        log.warning(
+            "Не удалось обновить устаревшую кнопку"
+        )
+
+    return ConversationHandler.END
+
+
+# 4.4 - Обрабатывает устаревшую кнопку отмены.
+async def coupon_confirm_no(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+
+    await query.answer(
+        "Купон не создан."
+    )
+
+    try:
+        await query.edit_message_text(
+            "Купон не создан.\n"
+            "Для возврата в меню введите /start."
+        )
+
+    except Exception:
+        log.warning(
+            "Не удалось обновить устаревшую кнопку отмены"
+        )
+
+    return ConversationHandler.END
+
+
+# ============================================================
+# БЛОК 5 - ПРОСМОТР КУПОНОВ
+# ============================================================
+
+# 5 - Показывает историю купонов текущего пользователя.
+async def my_coupons(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    tg_id = update.effective_user.id
+    coupons = coupons_db.list_for_user(tg_id)
+
+    if not coupons:
+        await update.message.reply_text(
+            "У вас пока нет купонов."
+        )
+
+        return
+
+    lines = [
+        f"• {c['number']} — {c['issued_at']}"
+        for c in coupons
+    ]
+
+    await update.message.reply_text(
+        "Ваши купоны:\n" + "\n".join(lines)
+    )
+
+
+# ============================================================
+# БЛОК 8 - ОТМЕНА ДЕЙСТВИЯ
+# ============================================================
+
+# 8 - Отменяет текущий диалог и очищает временные данные.
+async def cancel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "Отменено. /start для начала."
+    )
+
+    return ConversationHandler.END
+
+
+# ============================================================
+# БЛОК 6 - ФОРМИРОВАНИЕ ТЕКСТОВЫХ ОТЧЁТОВ
+# ============================================================
+
+# 6.2 - Запрашивает месяц отчёта по кнопке администратора.
+async def report_click(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+
+    await query.answer()
+
+    user = users_db.get_by_tg(query.from_user.id)
+
+    if not user or user["role"] != "admin":
+        await query.edit_message_text(
+            "⛔ Недостаточно прав."
+        )
+
+        return ConversationHandler.END
+
+    await query.edit_message_text(
+        "Отчёт за какой месяц? "
+        "Введите номер месяца (1–12):"
+    )
+
+    return WAIT_REPORT_MONTH
+
+
+# 6.3 - Проверяет месяц и отправляет текстовый отчёт.
+async def got_report_month(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user = users_db.get_by_tg(
+        update.effective_user.id
+    )
+
+    if not user or user["role"] != "admin":
+        await update.message.reply_text(
+            "⛔ Недостаточно прав."
+        )
+
+        return ConversationHandler.END
+
+    text = update.message.text.strip()
+
+    if not text.isdigit() or not (1 <= int(text) <= 12):
+        await update.message.reply_text(
+            "Введите корректный номер месяца "
+            "от 1 до 12 (или /cancel для отмены):"
+        )
+
+        return WAIT_REPORT_MONTH
+
+    month = int(text)
+    coupons = coupons_db.list_for_month(month)
+
+    if not coupons:
+        await update.message.reply_text(
+            f"За месяц {month:02d} купоны не выдавались.",
+            reply_markup=kb_admin_panel(),
+        )
+
+        return ConversationHandler.END
+
+    # Формируем отчёт.
+    lines = [
+        f"📊 Отчёт за месяц {month:02d} "
+        f"(всего: {len(coupons)}):"
+    ]
+
+    for c in coupons:
+        status = c.get("status", "issu
