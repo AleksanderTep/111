@@ -1,0 +1,463 @@
+
+    # Формируем отчёт.
+    lines = [
+        f"📊 Отчёт за месяц {month:02d} "
+        f"(всего: {len(coupons)}):"
+    ]
+
+    for c in coupons:
+        status = c.get("status", "issued")
+        mark = "🔥" if status == "used" else "🟢"
+
+        lines.append(
+            f"{mark} {c['number']} | "
+            f"{c['email']} | "
+            f"{c['issued_at']} | {status}"
+        )
+
+    report = "\n".join(lines)
+
+    # Telegram ограничивает длину сообщения,
+    # поэтому разбиваем отчёт на части.
+    for chunk_start in range(0, len(report), 4000):
+        await update.message.reply_text(
+            report[chunk_start:chunk_start + 4000],
+            reply_markup=(
+                kb_admin_panel()
+                if chunk_start + 4000 >= len(report)
+                else None
+            ),
+        )
+
+    return ConversationHandler.END
+
+
+# ============================================================
+# БЛОК 4 - УВЕДОМЛЕНИЕ АДМИНИСТРАТОРОВ
+# ============================================================
+
+# 4.5 - Уведомляет администраторов после выдачи.
+async def notify_admins_about_coupon(
+    context: ContextTypes.DEFAULT_TYPE,
+    number: str,
+    owner_email: str,
+    owner_tg_id: int,
+    issued_at: str,
+):
+    """Рассылает уведомление о новом купоне."""
+
+    if not NOTIFY_TELEGRAM_IDS:
+        return
+
+    text = (
+        "🆕 Выдан новый купон\n"
+        f"№ <b>{escape(str(number))}</b>\n"
+        f"Владелец: {escape(owner_email)}\n"
+        f"Время: {escape(str(issued_at))}\n"
+        "Статус: issued"
+    )
+
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🔥 Погасить купон",
+                callback_data=f"use_coupon:{number}"
+            )
+        ]
+    ])
+
+    for tg_id in NOTIFY_TELEGRAM_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=tg_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+
+        except Exception as e:
+            log.warning(
+                "Не удалось уведомить %s: %s",
+                tg_id,
+                e,
+            )
+
+
+# ============================================================
+# БЛОК 7 - ГАШЕНИЕ КУПОНОВ
+# ============================================================
+
+# 7.1 - Проверяет права и погашает купон через хранилище.
+async def use_coupon(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+
+    # 1) Проверка прав администратора
+    # или получателя уведомлений.
+    user_tg = query.from_user.id
+    db_user = users_db.get_by_tg(user_tg)
+
+    is_notifier = user_tg in NOTIFY_TELEGRAM_IDS
+
+    is_admin = bool(
+        db_user and db_user.get("role") == "admin"
+    )
+
+    if not (is_notifier or is_admin):
+        await query.answer(
+            "⛔ Недостаточно прав",
+            show_alert=True,
+        )
+
+        return
+
+    # 2) Получение номера из callback_data.
+    # Формат: use_coupon:NUMBER.
+    try:
+        _, number = query.data.split(":", 1)
+
+    except ValueError:
+        await query.answer(
+            "Некорректные данные кнопки",
+            show_alert=True,
+        )
+
+        return
+
+    # 3) Проверка и изменение статуса
+    # купона на уровне хранилища.
+    try:
+        result = coupons_db.mark_used(number)
+
+    except Exception:
+        log.exception(
+            "Ошибка погашения купона %s",
+            number,
+        )
+
+        await query.answer(
+            "Не удалось погасить купон. "
+            "Попробуйте позже.",
+            show_alert=True,
+        )
+
+        return
+
+    # 4) Обработка результата погашения.
+    if result == "not_found":
+        await query.answer(
+            "Купон не найден",
+            show_alert=True,
+        )
+
+        return
+
+    if result == "already":
+        await query.answer(
+            "Купон уже погашен",
+            show_alert=True,
+        )
+
+        await _refresh_coupon_message(
+            query,
+            number,
+            status="used",
+            note="⚠️ Купон уже был погашен ранее",
+        )
+
+        return
+
+    if result == "expired":
+        await query.answer(
+            "Срок действия купона истёк.",
+            show_alert=True,
+        )
+
+        await _refresh_coupon_message(
+            query,
+            number,
+            status="expired",
+            note="⛔ Срок действия купона истёк",
+        )
+
+        return
+
+    if result != "ok":
+        log.error(
+            "Неизвестный результат погашения: %s",
+            result,
+        )
+
+        await query.answer(
+            "Не удалось погасить купон.",
+            show_alert=True,
+        )
+
+        return
+
+    await query.answer(
+        "✅ Купон погашен"
+    )
+
+    await _refresh_coupon_message(
+        query,
+        number,
+        status="used",
+        note="✅ Купон погашен",
+    )
+
+
+# 7.2 - Обновляет сообщение и убирает кнопку погашения.
+async def _refresh_coupon_message(
+    query,
+    number: str,
+    status: str,
+    note: str,
+):
+    """Обновляет исходное сообщение о купоне."""
+
+    try:
+        original = (
+            query.message.text_html
+            or query.message.text
+            or ""
+        )
+
+        # Подменяем строку статуса.
+        lines = []
+
+        for line in original.split("\n"):
+            if line.startswith("Статус:"):
+                lines.append(
+                    f"Статус: <b>{status}</b>"
+                )
+
+            else:
+                lines.append(line)
+
+        lines.append(note)
+
+        new_text = "\n".join(lines)
+
+        await query.edit_message_text(
+            text=new_text,
+            parse_mode="HTML",
+            reply_markup=None,
+        )
+
+    except Exception as e:
+        log.warning(
+            "Не удалось обновить сообщение купона %s: %s",
+            number,
+            e,
+        )
+
+
+# ============================================================
+# БЛОК 6 - ФОРМИРОВАНИЕ EXCEL-ОТЧЁТОВ
+# ============================================================
+
+# 6.4 - Формирует, отправляет и удаляет временный Excel-отчёт.
+async def report_excel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+
+    await query.answer()
+
+    user = users_db.get_by_tg(
+        query.from_user.id
+    )
+
+    if not user or user["role"] != "admin":
+        await query.edit_message_text(
+            "⛔ Недостаточно прав."
+        )
+
+        return
+
+    coupons = coupons_db.list_all()
+
+    if not coupons:
+        await query.edit_message_text(
+            "Купонов пока нет.",
+            reply_markup=kb_admin_panel(),
+        )
+
+        return
+
+    await query.edit_message_text(
+        "Готовлю файл…"
+    )
+
+    timestamp = datetime.now(LOCAL_TZ).strftime(
+        "%Y%m%d_%H%M%S"
+    )
+
+    filename = f"coupons_{timestamp}.xlsx"
+    path = os.path.join(REPORTS_DIR, filename)
+
+    try:
+        build_coupons_xlsx(coupons, path)
+
+    except Exception as e:
+        log.exception(
+            "Ошибка генерации xlsx: %s",
+            e,
+        )
+
+        await query.message.reply_text(
+            "Не удалось сформировать файл, "
+            "попробуйте позже.",
+            reply_markup=kb_admin_panel(),
+        )
+
+        return
+
+    with open(path, "rb") as f:
+        await query.message.reply_document(
+            document=f,
+            filename=filename,
+            caption=f"📥 Все купоны: {len(coupons)} шт.",
+        )
+
+    # Уборка: удаляем файл с диска после отправки.
+    try:
+        os.remove(path)
+
+    except OSError:
+        pass
+
+    await query.message.reply_text(
+        "Готово.",
+        reply_markup=kb_admin_panel(),
+    )
+
+
+# ============================================================
+# БЛОК 9 - НАСТРОЙКА И ЗАПУСК БОТА
+# ============================================================
+
+# 9 - Настраивает приложение, обработчики и запускает polling.
+def main():
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(False)
+        .build()
+    )
+
+    # 1) Настройка диалогов регистрации и отчётности.
+    conv = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(
+                register_click,
+                pattern="^register$",
+            ),
+
+            CallbackQueryHandler(
+                report_click,
+                pattern="^report$",
+            ),
+        ],
+
+        states={
+            WAIT_EMAIL: [
+                MessageHandler(
+                    filters.TEXT
+                    & ~filters.COMMAND
+                    & filters.ChatType.PRIVATE,
+                    got_email,
+                )
+            ],
+
+            WAIT_CODE: [
+                MessageHandler(
+                    filters.TEXT
+                    & ~filters.COMMAND
+                    & filters.ChatType.PRIVATE,
+                    got_code,
+                )
+            ],
+
+            WAIT_REPORT_MONTH: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND,
+                    got_report_month,
+                )
+            ],
+        },
+
+        fallbacks=[
+            CommandHandler("start", start),
+            CommandHandler("cancel", cancel),
+        ],
+
+        per_message=False,
+    )
+
+    # 2) Диалоги регистрируются раньше общих команд,
+    # чтобы /start корректно завершал активный диалог.
+    app.add_handler(conv)
+
+    app.add_handler(
+        CommandHandler("start", start)
+    )
+
+    app.add_handler(
+        CommandHandler("mycoupons", my_coupons)
+    )
+
+    app.add_handler(
+        CommandHandler("report", report_cmd)
+    )
+
+    # 3) Обработчики создания и погашения купонов.
+    app.add_handler(
+        CallbackQueryHandler(
+            create_coupon,
+            pattern="^create_coupon$",
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            use_coupon,
+            pattern=r"^use_coupon:",
+        )
+    )
+
+    # 4) Безопасная обработка старых кнопок
+    # подтверждения повторной выдачи.
+    app.add_handler(
+        CallbackQueryHandler(
+            coupon_confirm_yes,
+            pattern="^coupon_confirm_yes$",
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            coupon_confirm_no,
+            pattern="^coupon_confirm_no$",
+        )
+    )
+
+    # 5) Обработчик Excel-отчётности.
+    app.add_handler(
+        CallbackQueryHandler(
+            report_excel,
+            pattern="^report_excel$",
+        )
+    )
+
+    log.info("Бот запущен")
+
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
