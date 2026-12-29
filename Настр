@@ -1,0 +1,4 @@
+Настраиваем VS Code
+Нажми Ctrl + Shift + P.
+Введи Python: Select Interpreter.
+Выбери интерпретатор из .venv.
