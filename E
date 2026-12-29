@@ -1,0 +1,3 @@
+source venv/bin/activate
+source .venv/bin/activate
+history | grep -i nexus
