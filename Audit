@@ -1,0 +1,133 @@
+import re
+from collections import Counter
+from datetime import datetime, timezone, timedelta
+from openpyxl import Workbook
+from openpyxl.styles import Font
+
+# ============================================================
+# БЛОК 1 - Настройки
+# ============================================================
+
+INPUT_FILE = "загрузки.txt"
+OUTPUT_FILE = "report.xlsx"
+
+PRICE = 200
+EXCLUDED_EMAIL = "avlivinsky@derzhava.ru"
+
+MOSCOW_TZ = timezone(timedelta(hours=3))
+CUTOFF = datetime(2026, 12, 29, tzinfo=MOSCOW_TZ)
+
+# ============================================================
+# БЛОК 2 - Чтение TXT
+# ============================================================
+
+with open(INPUT_FILE, "r", encoding="utf-8-sig") as file:
+    text = file.read()
+
+records = re.split(r"(?m)^\s*-\s+number:", text)[1:]
+
+if not records:
+    raise ValueError("Записи купонов не найдены")
+
+counts = Counter()
+
+excluded_email = 0
+excluded_date = 0
+excluded_status = 0
+errors = 0
+
+# ============================================================
+# БЛОК 3 - Обработка записей
+# ============================================================
+
+for record in records:
+
+    fields = {}
+
+    for line in record.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            fields[key.strip()] = value.strip().strip("'\"")
+
+    # 3.1 - Получаем необходимые поля.
+    email = fields.get("email", "").lower().strip()
+    status = fields.get("status", "").lower().strip()
+    issued_at = fields.get("issued_at", "")
+
+    # 3.2 - Исключаем Ливинского.
+    if email == EXCLUDED_EMAIL:
+        excluded_email += 1
+        continue
+
+    # 3.3 - Проверяем дату.
+    try:
+        date = datetime.fromisoformat(issued_at)
+
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=MOSCOW_TZ)
+
+    except ValueError:
+        errors += 1
+        continue
+
+    # 3.4 - Исключаем 29 декабря и более поздние даты.
+    if date >= CUTOFF:
+        excluded_date += 1
+        continue
+
+    # 3.5 - Учитываем только погашенные купоны.
+    if status != "used":
+        excluded_status += 1
+        continue
+
+    # 3.6 - Проверяем наличие email.
+    if not email or "@" not in email:
+        errors += 1
+        continue
+
+    # 3.7 - Считаем посещения.
+    counts[email] += 1
+
+# ============================================================
+# БЛОК 4 - Создание Excel
+# ============================================================
+
+if errors:
+    raise ValueError(f"Некорректных записей: {errors}. Проверьте исходный файл.")
+
+if not counts:
+    raise ValueError("Нет купонов, подходящих под условия отчёта")
+
+wb = Workbook()
+ws = wb.active
+ws.title = "Отчет"
+
+ws.append(["Email", "Сумма, руб."])
+
+for email, count in sorted(counts.items()):
+    ws.append([email, count * PRICE])
+
+for cell in ws[1]:
+    cell.font = Font(bold=True)
+
+ws.column_dimensions["A"].width = 45
+ws.column_dimensions["B"].width = 20
+
+ws.freeze_panes = "A2"
+ws.auto_filter.ref = ws.dimensions
+
+wb.save(OUTPUT_FILE)
+
+# ============================================================
+# БЛОК 5 - Итоги
+# ============================================================
+
+print("Отчет успешно создан!")
+print(f"Всего купонов: {len(records)}")
+print(f"Исключено купонов Ливинского: {excluded_email}")
+print(f"Исключено по дате: {excluded_date}")
+print(f"Исключено непогашенных: {excluded_status}")
+print(f"Количество сотрудников: {len(counts)}")
+print(f"Количество посещений: {sum(counts.values())}")
+print(f"Итоговая сумма: {sum(counts.values()) * PRICE} руб.")
+print(f"Готовый файл: {OUTPUT_FILE}")
