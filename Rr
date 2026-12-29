@@ -1,0 +1,24 @@
+.\.venv\Scripts\python.exe --version
+
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+
+notepad requirements.txt
+
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+.\.venv\Scripts\python.exe -m pip list
+
+.\.venv\Scripts\python.exe -m pip check
+
+.\.venv\Scripts\Activate.ps1
+
+dddddd
+
+.\.venv\Scripts\python.exe 1.py
+
+python 1.py
+
+
+.\.venv\Scripts\python.exe -m pip freeze > requirements-lock.txt
+
+
