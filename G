@@ -1,0 +1,8 @@
+source venv/bin/activate
+
+python -m pip install PyYAML openpyxl
+
+python cou.py "coupons (1).yml"
+
+ls -lh *.xlsx
+
