@@ -1,0 +1,21 @@
+python -m venv .venv
+
+notepad requirements.txt
+
+pyyaml
+openpyxl
+pandas
+numpy
+python-docx
+requests
+pillow
+xlsxwriter
+
+
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+
+.\.venv\Scripts\python.exe 1.py
+
+
+python --version
