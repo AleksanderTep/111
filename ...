@@ -1,0 +1,93 @@
+from pathlib import Path
+from collections import Counter
+from datetime import date, datetime, timezone, timedelta
+import sys
+import yaml
+from openpyxl import Workbook
+from openpyxl.styles import Font
+
+BASE = Path(__file__).resolve().parent
+# Последний день отчёта включительно.
+END_DATE = date(2026, 12, 28)
+TEST_NUMBER = '0000'
+MOSCOW = timezone(timedelta(hours=3))
+# Только погашенные купоны. Для всех выданных: {'issued', 'used'}.
+STATUSES = {'used'}
+PRICE = 200
+
+def records(obj):
+    if isinstance(obj, dict):
+        if {'email', 'status', 'issued_at'} <= obj.keys():
+            yield obj
+        else:
+            for value in obj.values():
+                yield from records(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from records(value)
+
+def main():
+    if len(sys.argv) > 1:
+        source = Path(sys.argv[1])
+    else:
+        candidates = [p for p in (BASE / 'coupons.yml', BASE / 'coupons.yaml', BASE / 'coupons (1).yml') if p.is_file()]
+        if len(candidates) != 1:
+            raise ValueError('Укажите нужный YAML явно: python3 coupon_report_final.py "coupons (1).yml"')
+        source = candidates[0]
+    with source.open(encoding='utf-8-sig') as f:
+        data = yaml.safe_load(f)
+    rows = list(records(data))
+    if not rows:
+        raise ValueError('Записи купонов не найдены. Проверьте структуру YAML.')
+    print('Статусы в файле:', dict(Counter(str(r['status']) for r in rows)))
+    # Находим владельца проверочного купона. Не создаём отчёт, если он не найден.
+    excluded = {str(r['email'] or '').strip().lower() for r in rows
+                if str(r.get('number', '')).strip() == TEST_NUMBER}
+    if len(excluded) != 1 or not next(iter(excluded), ''):
+        raise ValueError('Не удалось однозначно определить email купона 0000. Проверьте номер.')
+    counts = Counter()
+    skipped_test = skipped_date = 0
+    for r in rows:
+        if str(r['status']).strip().lower() not in STATUSES:
+            continue
+        email = str(r['email'] or '').strip().lower()
+        if email in excluded:
+            skipped_test += 1
+            continue
+        raw = r['issued_at']
+        try:
+            stamp = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).strip())
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=MOSCOW)
+            day = stamp.astimezone(MOSCOW).date()
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f'Некорректная дата купона {r.get("number")}: {raw!r}') from exc
+        if day > END_DATE:
+            skipped_date += 1
+            continue
+        if email:
+            counts[email] += 1
+    if not counts:
+        raise ValueError('Нет подходящих купонов. Проверьте END_DATE и STATUSES.')
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Отчёт'
+    ws.append(['Email', 'Сумма, руб.'])
+    for email, count in sorted(counts.items()):
+        ws.append([email, count * PRICE])
+        ws.cell(ws.max_row, 1).data_type = 's'
+    ws.column_dimensions['A'].width = 45
+    ws.column_dimensions['B'].width = 20
+    ws.freeze_panes = 'A2'
+    ws.auto_filter.ref = ws.dimensions
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    output = BASE / 'coupon_report.xlsx'
+    wb.save(output)
+    print(f'Сотрудников: {len(counts)}; купонов: {sum(counts.values())}; сумма: {sum(counts.values()) * PRICE} руб.')
+    print(f'Исключено погашенных купонов проверочной почты: {skipped_test}')
+    print(f'Исключено погашенных купонов после 28 декабря: {skipped_date}')
+    print(f'Готово: {output}')
+
+if __name__ == '__main__':
+    main()
