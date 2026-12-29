@@ -1,0 +1,1 @@
+.\.venv\Scripts\python.exe -c "import yaml, openpyxl, pandas, docx; print('OK')"
