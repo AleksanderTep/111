@@ -1,0 +1,159 @@
+import sys
+
+from elasticsearch import Elasticsearch
+import requests
+import hashlib
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+GITLAB_URL = "https://gitlab.bank.ats"  # Change to your GitLab URL
+GITLAB_TOKEN = {
+    "23": "",
+    "38": ""
+}
+ELASTIC_URL = "https://elastic-search.bank.ats:9200"  # Your Elasticsearch local instance
+ELASTIC_PASSWORD = ""
+INDEX_PREFIX = "gitlab-code-search-"
+
+index_mapping = {
+    "settings": {
+        "index": {
+            "max_ngram_diff": 20
+        },
+        "analysis": {
+            "analyzer": {
+                # 1. Анализатор БЕЗ учета регистра (уже настроенный ранее)
+                "code_ngram_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": ["lowercase", "code_ngram_filter"]
+                },
+                "code_search_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": ["lowercase"]
+                },
+
+                # 2. НОВЫЕ АНАЛИЗАТОРЫ: С учетом регистра (УБРАН фильтр lowercase)
+                "code_ngram_cs_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": ["code_ngram_filter"]  # Только нарезка, регистр не трогаем
+                },
+                "code_search_cs_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": []  # Никаких фильтров, ищем строку как есть
+                }
+            },
+            "filter": {
+                "code_ngram_filter": {
+                    "type": "ngram",
+                    "min_gram": 3,
+                    "max_gram": 20
+                }
+            }
+        }
+    },
+    "mappings": {
+        "properties": {
+            "project_id": {"type": "integer"},
+            "file_path": {"type": "keyword"},
+            # Настраиваем мульти-поле content
+            "content": {
+                "type": "text",
+                "analyzer": "code_ngram_analyzer",
+                "search_analyzer": "code_search_analyzer",
+                "fields": {
+                    # Подполе для поиска С УЧЕТОМ регистра
+                    "case_sensitive": {
+                        "type": "text",
+                        "analyzer": "code_ngram_cs_analyzer",
+                        "search_analyzer": "code_search_cs_analyzer"
+                    }
+                }
+            }
+        }
+    }
+}
+
+size_dict = { 'l32k': 0, 'g32k': 0 }
+
+def index_project_files(project_id, project_name, ref="main"):
+    """Fetches all repository files via GitLab API and indexes them into Elasticsearch."""
+    print('index: {}/{}/{}'.format(project_id, project_name, ref))
+
+    # Initialize Elasticsearch Client
+    es = Elasticsearch([ELASTIC_URL], basic_auth=("elastic", ELASTIC_PASSWORD), verify_certs=False)
+    index_name = INDEX_PREFIX + str(project_id) + '-' + str(ref)
+    if es.indices.exists(index=index_name):
+        es.indices.delete(index=index_name)
+    print('create index: {}'.format(index_name))
+    es.indices.create(index=index_name, body=index_mapping)
+    print(f"    index created: {index_name}")
+
+    # 1. Fetch the entire file tree recursively
+    headers = {"PRIVATE-TOKEN": GITLAB_TOKEN.get(str(project_id), 'sorry')}
+    tree_url = f"{GITLAB_URL}/api/v4/projects/{project_id}/repository/tree"
+    page = 1
+    indexed_files = 0
+
+    print('fetching tree for {}/{}'.format(project_id, ref))
+    while True:
+        params = {"recursive": True, "ref": ref, "per_page": 100, "page": page}
+        try:
+            response = requests.get(tree_url, headers=headers, params=params, verify=False)
+            if response.status_code != 200:
+                print(f"Failed to fetch tree for project {project_id}: {response.text}")
+                return
+            # print('    tree response status: {}'.format(response.status_code))
+
+            items = response.json()
+            if not items:
+                break
+            print('page: {}, indexed before: {}, new items: {}'.format(page, indexed_files, len(items)))
+
+            for item in items:
+                filename = item['name']
+                #print(filename)
+                # только ЦФТшные исходники, остальное пропускаем
+                if (item['type'] == 'blob') and (filename[0] != '.') and (item['path'][0] != '.') and (filename[filename.find('.')+1:] in ['plp', 'vw', 'tbp']):
+                    print(item)
+                    file_path = item['path']
+
+                    # URL-encode the file path as required by GitLab API
+                    #encoded_path = requests.utils.quote(file_path, safe='')
+                    encoded_path = file_path.replace("/", "%2F")
+                    file_url = f"{GITLAB_URL}/api/v4/projects/{project_id}/repository/files/{encoded_path}/raw"
+                    #print('    fetch url: {}'.format(file_url))
+                    file_res = requests.get(file_url, headers=headers, params={"ref": ref}, verify=False)
+                    if file_res.status_code == 200:
+                        content_decoded = file_res.text
+                        file_length = len(content_decoded.encode("utf-8"))
+                        if file_length <= 32000:
+                            size_dict['l32k'] += 1
+                        else:
+                            size_dict['g32k'] += 1
+
+                        # 3. Index document into Elasticsearch using its API
+                        document = {
+                            "project_id": project_id,
+                            "project_name": project_name,
+                            "file_path": file_path,
+                            "content": content_decoded
+                        }
+
+                        doc_id = hashlib.md5(f"{project_id}_{file_path}".encode('utf-8')).hexdigest() # Unique ID per file
+                        #print('index: {}/{}'.format(doc_id, file_path))
+                        es.index(index=index_name, id=doc_id, document=document)
+                        # print(f"Indexed: {project_name} -> {file_path}")
+                        indexed_files += 1
+        except Exception as e:
+            print(f"Error indexing project {project_id}: {e}")
+        page += 1
+    print(f"Successfully sync'd project {project_name}")
+
+if __name__ == '__main__':
+    index_project_files(sys.argv[1], sys.argv[2], sys.argv[3])
+    print(size_dict)
