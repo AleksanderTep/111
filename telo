@@ -1,0 +1,230 @@
+index_mapping = {
+    "settings": {
+        "index": {"max_ngram_diff": 20},
+        "analysis": {
+            "analyzer": {
+                "code_ngram_analyzer": {
+                    "type": "custom", "tokenizer": "whitespace",
+                    "filter": ["lowercase", "code_ngram_filter"]
+                },
+                "code_search_analyzer": {
+                    "type": "custom", "tokenizer": "whitespace", "filter": ["lowercase"]
+                },
+                "code_ngram_cs_analyzer": {
+                    "type": "custom", "tokenizer": "whitespace",
+                    "filter": ["code_ngram_filter"]
+                },
+                "code_search_cs_analyzer": {
+                    "type": "custom", "tokenizer": "whitespace", "filter": []
+                }
+            },
+            "filter": {
+                "code_ngram_filter": {
+                    "type": "ngram", "min_gram": 3, "max_gram": 20
+                }
+            }
+        }
+    },
+    "mappings": {
+        "properties": {
+            "project_id": {"type": "integer"},
+            "file_path": {"type": "keyword"},
+            "content": {
+                "type": "text",
+                "analyzer": "code_ngram_analyzer",
+                "search_analyzer": "code_search_analyzer",
+                "fields": {
+                    "case_sensitive": {
+                        "type": "text",
+                        "analyzer": "code_ngram_cs_analyzer",
+                        "search_analyzer": "code_search_cs_analyzer"
+                    }
+                }
+            }
+        }
+    }
+}
+
+# ЧЕРНОВИК ДЛЯ ibso/develop. Не заменять им действующий индексатор на builder.
+# Обычный запуск: только просмотр плана изменений, без записи в Elasticsearch.
+# Реальная запись возможна только с --apply и только в отдельный TEST-индекс.
+# Исходный индекс должен быть предварительно полностью сформирован.
+# Автоматический запуск и сохранение последнего синхронизированного SHA — отдельные задачи.
+MAX_WORKERS = 4
+TEST_SUFFIX = "-incremental-test"
+SOURCE_EXTENSIONS = (".plp", ".vw", ".tbp")
+size_dict = {"l32k": 0, "g32k": 0}
+
+
+def is_source_file(path):
+    if not path or path.startswith("."):
+        return False
+    name = path.rsplit("/", 1)[-1]
+    return bool(name and not name.startswith(".")
+                and name.endswith(SOURCE_EXTENSIONS))
+
+
+def get_changes(project_id, headers, before_sha, after_sha):
+    """GitLab API: сравнение снимков Git до и после обновления develop."""
+    url = f"{GITLAB_URL}/api/v4/projects/{project_id}/repository/compare"
+    response = requests.get(
+        url, headers=headers,
+        params={"from": before_sha, "to": after_sha, "straight": True},
+        verify=False, timeout=(10, 30)
+    )
+    response.raise_for_status()
+    payload = response.json()
+
+    # При слишком большой разнице GitLab может вернуть неполный список файлов.
+    # Запрещаем частичную синхронизацию, чтобы не потерять изменения.
+    if payload.get("compare_timeout"):
+        raise RuntimeError("GitLab compare_timeout: список изменений неполный")
+    diffs = payload.get("diffs")
+    if not isinstance(diffs, list):
+        raise RuntimeError("GitLab не вернул список diffs")
+    return diffs
+
+
+def build_change_plan(diffs):
+    """План без сетевых обращений: обновить/добавить, удалить."""
+    to_upsert = set()
+    to_delete = set()
+
+    for diff in diffs:
+        old_path = diff.get("old_path")
+        new_path = diff.get("new_path")
+        renamed = bool(diff.get("renamed_file"))
+        deleted = bool(diff.get("deleted_file"))
+
+        if renamed and old_path != new_path and is_source_file(old_path):
+            to_delete.add(old_path)
+        elif deleted and is_source_file(old_path):
+            to_delete.add(old_path)
+
+        if not deleted and is_source_file(new_path):
+            to_upsert.add(new_path)
+
+    # Если путь удалён и создан заново внутри диапазона коммитов,
+    # его конечное состояние — наличие файла, поэтому выполняем upsert.
+    to_delete.difference_update(to_upsert)
+    return sorted(to_upsert), sorted(to_delete)
+
+
+def document_id(project_id, path):
+    # Совместим с исходным index-project-branch.py.
+    return hashlib.md5(f"{project_id}_{path}".encode("utf-8")).hexdigest()
+
+
+def upsert_file(es, index_name, project_id, project_name, path, after_sha, headers):
+    # Читаем именно новый коммит, а не изменяемую ссылку develop.
+    encoded_path = requests.utils.quote(path, safe="")
+    url = (f"{GITLAB_URL}/api/v4/projects/{project_id}/"
+           f"repository/files/{encoded_path}/raw")
+    response = requests.get(
+        url, headers=headers, params={"ref": after_sha},
+        verify=False, timeout=(10, 30)
+    )
+    response.raise_for_status()
+    content = response.text
+
+    document = {
+        "project_id": int(project_id),
+        "project_name": project_name,
+        "file_path": path,
+        "content": content,
+    }
+    es.index(index=index_name, id=document_id(project_id, path), document=document)
+    return "l32k" if len(content.encode("utf-8")) <= 32000 else "g32k"
+
+
+def index_project_files(project_id, project_name, ref, before_sha, after_sha, apply=False):
+    """Инкрементальная обработка diff. По умолчанию безопасный dry-run."""
+    project_id = str(project_id)
+    if ref != "develop":
+        raise ValueError("Черновик предназначен только для ветки develop")
+    if not before_sha or not after_sha or set(before_sha) == {"0"}:
+        raise ValueError("Нужны два действительных SHA коммитов; для первого запуска нужен bootstrap")
+    if before_sha == after_sha:
+        print("Нет изменений: SHA совпадают")
+        return
+
+    token = GITLAB_TOKEN.get(project_id)
+    if not token:
+        raise RuntimeError(f"Не настроен GitLab token для проекта {project_id}")
+    headers = {"PRIVATE-TOKEN": token}
+
+    diffs = get_changes(project_id, headers, before_sha, after_sha)
+    to_upsert, to_delete = build_change_plan(diffs)
+    print(f"GitLab: {before_sha[:8]} -> {after_sha[:8]}")
+    print(f"Изменённых файлов в compare: {len(diffs)}")
+    print(f"К добавлению/обновлению: {len(to_upsert)}; к удалению: {len(to_delete)}")
+    for action, paths in (("UPSERT", to_upsert), ("DELETE", to_delete)):
+        for path in paths[:20]:
+            print(f"  {action}: {path}")
+        if len(paths) > 20:
+            print(f"  ... ещё {len(paths) - 20}")
+
+    if not apply:
+        print("DRY-RUN: Elasticsearch не изменён")
+        return
+
+    # ВАЖНО: только новый тестовый индекс. Ничего не удаляем и не пересоздаём.
+    index_name = f"{INDEX_PREFIX}{project_id}-{ref}{TEST_SUFFIX}"
+    es = Elasticsearch(
+        [ELASTIC_URL], basic_auth=("elastic", ELASTIC_PASSWORD),
+        verify_certs=False, request_timeout=30
+    )
+    if not es.indices.exists(index=index_name):
+        raise RuntimeError(
+            f"Тестовый индекс {index_name} отсутствует. "
+            "Сначала нужен начальный полный снимок (bootstrap), его здесь пока нет."
+        )
+
+    for path in to_delete:
+        # Отсутствие документа не считается ошибкой при повторном применении.
+        es.options(ignore_status=[404]).delete(
+            index=index_name, id=document_id(project_id, path)
+        )
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = {
+            executor.submit(
+                upsert_file, es, index_name, project_id, project_name,
+                path, after_sha, headers
+            ): path for path in to_upsert
+        }
+        for future in as_completed(futures):
+            kind = future.result()  # Ошибка GitLab/ES прерывает запуск, а не скрывается.
+            size_dict[kind] += 1
+
+    print(f"Тестовый индекс обновлён: {index_name}")
+    print(f"Обновлено: {len(to_upsert)}, удалено: {len(to_delete)}")
+    print(size_dict)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Черновик выборочной индексации ibso/develop по двум SHA"
+    )
+    parser.add_argument("project_id", help="ID проекта GitLab (например, 23)")
+    parser.add_argument("project_name", help="Имя проекта (например, ibso)")
+    parser.add_argument("ref", help="Только develop")
+    parser.add_argument("before_sha", help="SHA до изменения")
+    parser.add_argument("after_sha", help="SHA после изменения")
+    parser.add_argument(
+        "--apply", action="store_true",
+        help="Разрешить запись исключительно в заранее созданный тестовый индекс"
+    )
+    args = parser.parse_args()
+
+    try:
+        index_project_files(
+            args.project_id, args.project_name, args.ref,
+            args.before_sha, args.after_sha, apply=args.apply
+        )
+    except Exception as exc:
+        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc()
+        sys.exit(1)
