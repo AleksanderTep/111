@@ -1,0 +1,262 @@
+import sys
+
+from elasticsearch import Elasticsearch
+import requests
+import hashlib
+import urllib3
+import traceback #debug
+# MULTITHREADING: параллельная обработка файлов
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+GITLAB_URL = "https://gitlab.bank.ats"  # Change to your GitLab URL
+GITLAB_TOKEN = {
+    "23": "glpat-RaL63P-QKQ9FBJ19v1OWQ286MQp1OjE1CA.01.0y0t75vli",
+    "38": "glpat-ir8XzGGKXnYBGJnpTI0p2G86MQp1OjFsCA.01.0y00uijao"
+}
+ELASTIC_URL = "https://elastic-search.bank.ats:9200"  # Your Elasticsearch local instance
+ELASTIC_PASSWORD = "sWXncHgojgBfvtbWt1+Y"
+INDEX_PREFIX = "gitlab-code-search-"
+
+index_mapping = {
+    "settings": {
+        "index": {
+            "max_ngram_diff": 20
+        },
+        "analysis": {
+            "analyzer": {
+                # 1. Анализатор БЕЗ учета регистра (уже настроенный ранее)
+                "code_ngram_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": ["lowercase", "code_ngram_filter"]
+                },
+                "code_search_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": ["lowercase"]
+                },
+
+                # 2. НОВЫЕ АНАЛИЗАТОРЫ: С учетом регистра (УБРАН фильтр lowercase)
+                "code_ngram_cs_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": ["code_ngram_filter"]  # Только нарезка, регистр не трогаем
+                },
+                "code_search_cs_analyzer": {
+                    "type": "custom",
+                    "tokenizer": "whitespace",
+                    "filter": []  # Никаких фильтров, ищем строку как есть
+                }
+            },
+            "filter": {
+                "code_ngram_filter": {
+                    "type": "ngram",
+                    "min_gram": 3,
+                    "max_gram": 20
+                }
+            }
+        }
+    },
+    "mappings": {
+        "properties": {
+            "project_id": {"type": "integer"},
+            "file_path": {"type": "keyword"},
+            # Настраиваем мульти-поле content
+            "content": {
+                "type": "text",
+                "analyzer": "code_ngram_analyzer",
+                "search_analyzer": "code_search_analyzer",
+                "fields": {
+                    # Подполе для поиска С УЧЕТОМ регистра
+                    "case_sensitive": {
+                        "type": "text",
+                        "analyzer": "code_ngram_cs_analyzer",
+                        "search_analyzer": "code_search_cs_analyzer"
+                    }
+                }
+            }
+        }
+    }
+}
+
+size_dict = { 'l32k': 0, 'g32k': 0 }
+
+def index_project_files(project_id, project_name, ref="main"):
+    """Fetches all repository files via GitLab API and indexes them into Elasticsearch."""
+    print('index: {}/{}/{}'.format(project_id, project_name, ref))
+
+    # Initialize Elasticsearch Client
+    es = Elasticsearch([ELASTIC_URL], basic_auth=("elastic", ELASTIC_PASSWORD), verify_certs=False)
+    #index_name = INDEX_PREFIX + str(project_id) + '-' + str(ref) + '-debug300' #temp test 300
+    # MULTITHREADING TEST: отдельный индекс для 4 потоков
+    index_name = INDEX_PREFIX + str(project_id) + '-' + str(ref) + '-debug300-mt'
+
+
+    # 1. Fetch the entire file tree recursively
+    headers = {"PRIVATE-TOKEN": GITLAB_TOKEN.get(str(project_id), 'sorry')}
+    tree_url = f"{GITLAB_URL}/api/v4/projects/{project_id}/repository/tree"
+    page = 1                                                                     
+    indexed_files = 0
+    
+    response = requests.get(                                                                       #new
+        tree_url,
+        headers=headers,
+        params={"ref": ref, "per_page": 1},
+        verify=False,
+        timeout=30
+    )
+
+    if response.status_code != 200:
+        print(f"GitLab access check failed: HTTP {response.status_code}")
+        sys.exit(1)
+
+    if es.indices.exists(index=index_name):                                                      ###
+        es.indices.delete(index=index_name)
+    print('create index: {}'.format(index_name))
+    es.indices.create(index=index_name, body=index_mapping)
+    print(f"    index created: {index_name}")                                                    ###
+
+    print('fetching tree for {}/{}'.format(project_id, ref))
+    ##################################################################################################################
+
+    # MULTITHREADING: обработка одного файла в отдельном потоке
+    def process_item(item, current_page):
+        filename = item['name']
+        file_path = item['path']
+
+        # Сохраняем исходную логику отбора файлов ЦФТ
+        if not (
+            item['type'] == 'blob'
+            and filename
+            and file_path
+            and filename[0] != '.'
+            and file_path[0] != '.'
+            and filename[filename.find('.') + 1:] in ['plp', 'vw', 'tbp']
+        ):
+            return None
+
+
+        #print(f"File Match: page={current_page}", flush=True)                                   #File Match
+
+        # FIX: правильное кодирование пути для GitLab API
+        encoded_path = requests.utils.quote(file_path, safe='')
+
+        file_url = (
+            f"{GITLAB_URL}/api/v4/projects/"
+            f"{project_id}/repository/files/{encoded_path}/raw"
+        )
+
+        # TEMP DEBUG: диагностика HTTP-ошибок
+        file_res = requests.get(
+            file_url,
+            headers=headers,
+            params={"ref": ref},
+            verify=False,
+            timeout=30
+        )
+
+        if file_res.status_code != 200:
+            raise RuntimeError(
+                f"FILE DOWNLOAD FAILED: HTTP {file_res.status_code}, "
+                f"page {current_page}, "
+                f"extension {file_path.rsplit('.', 1)[-1]}"
+            )
+
+        content_decoded = file_res.text
+        file_length = len(content_decoded.encode('utf-8'))
+
+        document = {
+            "project_id": project_id,
+            "project_name": project_name,
+            "file_path": file_path,
+            "content": content_decoded
+        }
+
+        # Сохраняем прежний способ создания ID
+        doc_id = hashlib.md5(
+            f"{project_id}_{file_path}".encode('utf-8')
+        ).hexdigest()
+
+        # MULTITHREADING: запись документа в Elasticsearch
+        es_result = es.index(index=index_name, id=doc_id, document=document)###
+
+
+
+        #print(f"ES OK: page={current_page}, result={es_result.get('result')}", flush=True) 
+              
+
+
+
+        # Возвращаем результат в основной поток
+        if file_length <= 32000:
+            return 'l32k'            #опечатка до этого было 132 а не l32. KeyError: '132k' 
+        else:
+            return 'g32k'
+    ######################################################^^^^^^^^^^^^^^^########################################################
+
+    MAX_TEST_PAGES = None  #для диагностики и сравнения
+
+    while True:
+        if MAX_TEST_PAGES is not None and page > MAX_TEST_PAGES:                                                    #
+            print(f"TEST LIMIT REACHED: {MAX_TEST_PAGES} pages")
+            break                                                                             ###
+        params = {"recursive": True, "ref": ref, "per_page": 100, "page": page}
+        try:
+
+            print(f"T ST: page={page}", flush=True)
+            response = requests.get(tree_url, headers=headers, params=params, verify=False, timeout=(10,30))                   #add 
+            print(f"T DONE: page={page}, HTTP={response.status_code}", flush=True)
+
+
+            if response.status_code != 200:
+                print(f"Failed to fetch tree for project {project_id}: {response.text}")
+                sys.exit(1)                                                                            #new  было return
+            # print('    tree response status: {}'.format(response.status_code))
+
+
+
+            items = response.json()
+            if not items:
+                break
+            print('page: {}, indexed before: {}, new items: {}'.format(page, indexed_files, len(items)))
+            ###############################################################################################################
+            # MULTITHREADING: обработка файлов в 4 потока
+            MAX_WORKERS = 4
+
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                futures = [
+                    executor.submit(process_item, item, page)
+                    for item in items
+                ]
+
+                for future in as_completed(futures):
+                    result = future.result()
+
+                    if result is not None:
+                        indexed_files += 1
+                        size_dict[result] += 1
+
+            print(f"DEBUG_MT_CHECK: page={page}, items={len(items)}, Indexed total: {indexed_files}", flush=True)
+
+            print(
+                f"PAGE {page} COMPLETED. "
+                f"Indexed total: {indexed_files}"
+            )
+            #######################^^^^^^^^^^^^^^^^^^^^^^^^^^#########################
+        except Exception as e:
+            # TEMP DEBUG: показываем точную строку возникновения ошибки#########################################################
+            print(f"ERROR: {type(e).__name__}: {e}")
+            print(f"FAILED ON PAGE: {page}")
+            traceback.print_exc()
+            sys.exit(1)
+        page += 1
+    print(f"Successfully sync'd project {project_name}")
+
+if __name__ == '__main__':
+    index_project_files(sys.argv[1], sys.argv[2], sys.argv[3])
+    print(size_dict)
+
+
+
